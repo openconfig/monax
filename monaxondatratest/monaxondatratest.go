@@ -17,9 +17,8 @@
 package monaxondatratest
 
 import (
+	"context"
 	"fmt"
-
-	"golang.org/x/net/context"
 
 	log "github.com/golang/glog"
 	"github.com/openconfig/monax"

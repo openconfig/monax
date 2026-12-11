@@ -15,10 +15,9 @@
 package monax
 
 import (
+	"context"
 	"errors"
 	"fmt"
-
-	"golang.org/x/net/context"
 )
 
 var (

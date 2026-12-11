@@ -14,7 +14,7 @@
 
 package monax
 
-import "golang.org/x/net/context"
+import "context"
 
 // Handler is an interface for interacting with a component within the SUT.
 type Handler interface {

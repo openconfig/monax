@@ -15,10 +15,9 @@
 package math_test
 
 import (
+	"context"
 	"testing"
 	"time"
-
-	"golang.org/x/net/context"
 
 	"flag"
 

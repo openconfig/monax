@@ -15,10 +15,9 @@
 package monax
 
 import (
+	"context"
 	"errors"
 	"fmt"
-
-	"golang.org/x/net/context"
 
 	"github.com/cenkalti/backoff"
 	log "github.com/golang/glog"

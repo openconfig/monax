@@ -15,14 +15,13 @@
 package monax
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sync"
-
-	"golang.org/x/net/context"
 
 	log "github.com/golang/glog"
 	"golang.org/x/exp/maps"
@@ -229,7 +228,7 @@ type direction bool
 const forward = direction(true)  // wait for things that we depend on
 const reverse = direction(false) // wait for things that depend on us
 
-func walk(components []*Component, direction direction, fn func(component *Component) error) error {
+func walk(ctx context.Context, components []*Component, direction direction, fn func(component *Component) error) error {
 	// Set up a channel for each component to signal to its dependants (or
 	// dependencies, for the reverse case) when it is done.
 	for _, component := range components {
@@ -253,7 +252,20 @@ func walk(components []*Component, direction direction, fn func(component *Compo
 			if direction == reverse {
 				deps = component.rdeps
 			}
-			for range channelize(deps) {
+			select {
+			case <-ctx.Done():
+				mu.Lock()
+				defer mu.Unlock()
+				se.ErrorByComponent[component] = ctx.Err()
+				return
+			case <-channelize(deps):
+			}
+
+			if err := ctx.Err(); err != nil {
+				mu.Lock()
+				defer mu.Unlock()
+				se.ErrorByComponent[component] = err
+				return
 			}
 
 			// Do the operation, collecting any error.
@@ -265,9 +277,21 @@ func walk(components []*Component, direction direction, fn func(component *Compo
 		}()
 	}
 
-	// Wait for all of the components to finish.
-	for range channelize(components) {
+	// Wait for all of the components to finish or context cancellation.
+	select {
+	case <-ctx.Done():
+		// Even though the goroutine listens for ctx.Done(), we still need to catch
+		// it here to return faster in case the fn function call is slow or hangs.
+		mu.Lock()
+		defer mu.Unlock()
+		if sutErr := se.orNil(); sutErr != nil {
+			// The goroutine above could finish after the context is done, so don't
+			// return the sutErr pointer directly. This will capture the current state
+			// of the SUT at time of context cancellation.
+			return fmt.Errorf("%w: %v", ctx.Err(), sutErr.Error())
+		}
+		return ctx.Err()
+	case <-channelize(components):
+		return se.orNil()
 	}
-
-	return se.orNil()
 }

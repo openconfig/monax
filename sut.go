@@ -15,12 +15,11 @@
 package monax
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 	"sync"
-
-	"golang.org/x/net/context"
 
 	log "github.com/golang/glog"
 )
@@ -60,13 +59,13 @@ func (s *SUT) Started() bool {
 }
 
 func initializeComponents(ctx context.Context, components []*Component) error {
-	return walk(components, forward, func(component *Component) error {
+	return walk(ctx, components, forward, func(component *Component) error {
 		return component.initialize(ctx)
 	})
 }
 
-func (s *SUT) walk(direction direction, fn func(component *Component) error) error {
-	return walk(s.components, direction, fn)
+func (s *SUT) walk(ctx context.Context, direction direction, fn func(component *Component) error) error {
+	return walk(ctx, s.components, direction, fn)
 }
 
 // Start starts the components in the SUT.  If component A depends on an
@@ -108,7 +107,7 @@ func (s *SUT) Start(ctx context.Context) error {
 	}
 
 	log.InfoContextf(ctx, "Starting SUT")
-	err := s.walk(forward, func(component *Component) error {
+	err := s.walk(ctx, forward, func(component *Component) error {
 		return component.start(ctx)
 	})
 	if err == nil {
@@ -140,7 +139,7 @@ func (s *SUT) Stop(ctx context.Context) error {
 	s.interfaces.closeCachedInterfaces()
 
 	log.InfoContextf(ctx, "Stopping SUT")
-	err := s.walk(reverse, func(component *Component) error {
+	err := s.walk(ctx, reverse, func(component *Component) error {
 		return component.stop(ctx)
 	})
 	if err == nil {
@@ -165,7 +164,7 @@ func (s *SUT) Status(ctx context.Context) error {
 		return ErrNotStarted
 	}
 
-	return s.walk(forward, func(component *Component) error {
+	return s.walk(ctx, forward, func(component *Component) error {
 		return component.status(ctx)
 	})
 }

@@ -15,9 +15,8 @@
 package monax
 
 import (
+	"context"
 	"fmt"
-
-	"golang.org/x/net/context"
 
 	monaxpb "github.com/openconfig/monax/proto"
 )

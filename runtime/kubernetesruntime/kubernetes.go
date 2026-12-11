@@ -16,6 +16,7 @@ package kubernetesruntime
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -23,13 +24,12 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"time"
-
-	"golang.org/x/net/context"
 
 	"github.com/cenkalti/backoff"
 	"github.com/distribution/reference"
@@ -41,6 +41,7 @@ import (
 	"github.com/openconfig/monax"
 	kubernetesapps "k8s.io/api/apps/v1"
 	kubernetescore "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	kubernetesmeta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	appsv1 "k8s.io/client-go/kubernetes/typed/apps/v1"
@@ -60,6 +61,8 @@ const (
 
 var (
 	errBuildDockerImage                    = errors.New("build Docker image")
+	errComponentAlreadyStarted             = errors.New("component already started")
+	errComponentStarting                   = errors.New("component starting")
 	errCreateKubernetesClient              = errors.New("create Kubernetes client")
 	errCreateNamespace                     = errors.New("create namespace")
 	errDecodeKubernetesComponentParameters = errors.New("decode Kubernetes component parameters")
@@ -126,7 +129,9 @@ type kubernetesComponent struct {
 	deployment          *kubernetesapps.Deployment
 	service             *kubernetescore.Service
 	started             bool
+	starting            bool
 	interfaceByPortName map[string]*monaxpb.Interface
+	startDone           chan struct{}
 }
 
 type kubernetesTargets struct {
@@ -136,8 +141,12 @@ type kubernetesTargets struct {
 }
 
 func newKubernetesHandler() *kubernetesHandler {
-	logDir := filepath.Join(os.TempDir(), "monax-logs")
-	if err := os.MkdirAll(logDir, 0755); err != nil {
+	userDir := fmt.Sprintf("monax-logs-%d", os.Getuid())
+	if u, err := user.Current(); err == nil && u.Username != "" {
+		userDir = fmt.Sprintf("monax-logs-%s", u.Username)
+	}
+	logDir := filepath.Join(os.TempDir(), userDir)
+	if err := os.MkdirAll(logDir, 0700); err != nil {
 		log.Warningf("Failed to create log directory: %v", err)
 	}
 	return &kubernetesHandler{
@@ -209,6 +218,8 @@ func (h *kubernetesHandler) newDockerClient(parameters *runtimepb.KubernetesHand
 }
 
 func (h *kubernetesHandler) state(ctx context.Context, component *monax.Component) *kubernetesComponent {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	state, ok := h.stateByComponent[component]
 	if !ok {
 		log.FatalContextf(ctx, "Unexpected missing state: component %v", component)
@@ -223,6 +234,12 @@ func (h *kubernetesHandler) Initialize(ctx context.Context, component *monax.Com
 	parameters := new(runtimepb.KubernetesComponentParameters)
 	if err := component.Parameters().UnmarshalTo(parameters); err != nil {
 		return fmt.Errorf("%w: %v", errDecodeKubernetesComponentParameters, err)
+	}
+
+	// Only process the path fields for fail-fast validation now. The rest will be
+	// processed during Start() to handle "target" templates.
+	if err := monax.ProcessProto(nil, parameters, component, "deployment_path", "service_path", "docker"); err != nil {
+		return fmt.Errorf("%w: %w", errProcessVars, err)
 	}
 
 	if parameters.GetDocker().GetLoadToKind() && h.imageRepositoryAddr != "" {
@@ -411,24 +428,54 @@ func (h *kubernetesHandler) updateDeploymentContainers(ctx context.Context, depl
 	}
 }
 
-func (h *kubernetesHandler) Start(ctx context.Context, component *monax.Component) error {
+func (h *kubernetesHandler) ensureNamespace(ctx context.Context) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-
-	if h.namespace == "" {
-		if err := h.createNamespace(ctx); err != nil {
-			return err
-		}
+	if h.namespace != "" {
+		return nil
 	}
+	return h.createNamespace(ctx)
+}
 
+func (h *kubernetesHandler) Start(ctx context.Context, component *monax.Component) error {
 	state := h.state(ctx, component)
 
-	vars, err := monax.ProcessVars(nil, state.parameters.GetVars(), component)
-	if err != nil {
-		return fmt.Errorf("%w: %v", errProcessVars, err)
+	h.mu.Lock()
+	if state.starting {
+		h.mu.Unlock()
+		return fmt.Errorf("%w: component %v", errComponentStarting, component)
+	}
+	if state.started {
+		h.mu.Unlock()
+		return fmt.Errorf("%w: component %v", errComponentAlreadyStarted, component)
+	}
+	state.starting = true
+	state.startDone = make(chan struct{})
+	h.mu.Unlock()
+
+	defer func() {
+		close(state.startDone)
+		h.mu.Lock()
+		state.starting = false
+		h.mu.Unlock()
+	}()
+
+	if err := h.ensureNamespace(ctx); err != nil {
+		return err
 	}
 
-	deployment, err := h.startDeployment(ctx, state.deployment, state.parameters, vars)
+	// Reset state.parameters to the initial values in case of a restart.
+	if err := component.Parameters().UnmarshalTo(state.parameters); err != nil {
+		return fmt.Errorf("%w: %v", errDecodeKubernetesComponentParameters, err)
+	}
+
+	// Process all fields to replace template values.
+	if err := monax.ProcessProto(nil, state.parameters, component); err != nil {
+		return fmt.Errorf("%w: %w", errProcessVars, err)
+	}
+	state.interfaceByPortName = state.parameters.GetInterfaceByPortName()
+
+	deployment, err := h.startDeployment(ctx, state.deployment, state.parameters, state.parameters.GetVars())
 	if err != nil {
 		return fmt.Errorf("%w: %v", errStartDeployment, err)
 	}
@@ -439,7 +486,10 @@ func (h *kubernetesHandler) Start(ctx context.Context, component *monax.Componen
 		return fmt.Errorf("%w: %v", errStartService, err)
 	}
 	state.service = service
+
+	h.mu.Lock()
 	state.started = true
+	h.mu.Unlock()
 
 	return nil
 }
@@ -478,7 +528,7 @@ func (h *kubernetesHandler) startDeployment(ctx context.Context, deployment *kub
 	retryPolicy.MaxElapsedTime = time.Duration(params.GetWaitForDeploymentTimeoutSec()) * time.Second
 	if err := backoff.Retry(func() error {
 		return h.checkDeploymentHealth(ctx, deployment)
-	}, retryPolicy); err != nil {
+	}, backoff.WithContext(retryPolicy, ctx)); err != nil {
 		return nil, err
 	}
 	return result, nil
@@ -542,35 +592,63 @@ func (h *kubernetesHandler) startService(ctx context.Context, service *kubernete
 }
 
 func (h *kubernetesHandler) Stop(ctx context.Context, component *monax.Component) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	state := h.state(ctx, component)
 
+	h.mu.Lock()
+	startDone := state.startDone
+	starting := state.starting
+	started := state.started
+	h.mu.Unlock()
+
+	if !starting && !started && startDone == nil {
+		log.InfoContextf(ctx, "Skipping stop for Kubernetes component %v: has never tried to start", component)
+		return nil
+	}
+
+	if startDone != nil {
+		// Wait for any in-flight Up operation to finish before issuing Down so that
+		// Down always takes precedence and does not race with job creation.
+		log.InfoContextf(ctx, "Waiting for in-flight Kubernetes Up to finish before stopping component %v", component)
+		select {
+		case <-startDone:
+		case <-ctx.Done():
+			log.WarningContextf(ctx, "Context canceled while waiting for in-flight Kubernetes Up to finish on component %v: proceeding with teardown", component)
+		}
+	}
+
+	// Use an uncanceled context with a timeout so teardown succeeds even if the caller's ctx is canceled.
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+
+	log.InfoContextf(cleanupCtx, "Stopping Kubernetes component %v", component)
+
 	var stopDeploymentErr, stopServiceErr error
-	if err := h.stopDeployment(ctx, state.deployment); err != nil {
+	if err := h.stopDeployment(cleanupCtx, state.deployment); err != nil {
 		stopDeploymentErr = fmt.Errorf("%w: %v", errStopDeployment, err)
 	}
 	state.deployment.ResourceVersion = ""
 
-	if err := h.stopService(ctx, state.service); err != nil {
+	if err := h.stopService(cleanupCtx, state.service); err != nil {
 		stopServiceErr = fmt.Errorf("%w: %v", errStopService, err)
 	}
 
 	// Reset the state so that the component can be restarted.
 	state.service.ResourceVersion = ""
-	state.started = false
 
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	state.started = false
 	allStopped := true
-	for _, state := range h.stateByComponent {
-		if state.started {
+	for _, s := range h.stateByComponent {
+		if s.started || s.starting {
 			allStopped = false
 			break
 		}
 	}
-
 	var deleteNamespaceErr error
-	if allStopped {
-		deleteNamespaceErr = h.cleanupNamespace(ctx, state.service)
+	if allStopped && h.namespace != "" {
+		deleteNamespaceErr = h.cleanupNamespace(cleanupCtx, state.service)
 	}
 
 	errs := []error{stopDeploymentErr, stopServiceErr, deleteNamespaceErr}
@@ -626,7 +704,9 @@ func (h *kubernetesHandler) cleanupNamespace(ctx context.Context, service *kuber
 
 	log.InfoContextf(ctx, "Deleting namespace %s", h.namespace)
 	if err := h.kubectl.CoreV1().Namespaces().Delete(ctx, h.namespace, kubernetesmeta.DeleteOptions{}); err != nil {
-		return fmt.Errorf("%w: %s: %v", errDeleteNamespace, h.namespace, err)
+		if !apierrors.IsNotFound(err) {
+			return fmt.Errorf("%w: %s: %v", errDeleteNamespace, h.namespace, err)
+		}
 	}
 
 	h.namespace = ""
@@ -636,14 +716,27 @@ func (h *kubernetesHandler) cleanupNamespace(ctx context.Context, service *kuber
 func (h *kubernetesHandler) stopDeployment(ctx context.Context, deployment *kubernetesapps.Deployment) error {
 	log.InfoContextf(ctx, "Deleting deployment %s", deployment.Name)
 	if err := h.kubectl.CoreV1().ConfigMaps(deployment.Namespace).Delete(ctx, deployment.Name, kubernetesmeta.DeleteOptions{}); err != nil {
-		return err
+		if !apierrors.IsNotFound(err) {
+			return err
+		}
 	}
-	return h.kubectl.AppsV1().Deployments(deployment.Namespace).Delete(ctx, deployment.Name, kubernetesmeta.DeleteOptions{})
+
+	if err := h.kubectl.AppsV1().Deployments(deployment.Namespace).Delete(ctx, deployment.Name, kubernetesmeta.DeleteOptions{}); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (h *kubernetesHandler) stopService(ctx context.Context, service *kubernetescore.Service) error {
 	log.InfoContextf(ctx, "Deleting service %s", service.Name)
-	return h.kubectl.CoreV1().Services(service.Namespace).Delete(ctx, service.Name, kubernetesmeta.DeleteOptions{})
+	if err := h.kubectl.CoreV1().Services(service.Namespace).Delete(ctx, service.Name, kubernetesmeta.DeleteOptions{}); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (h *kubernetesHandler) Status(ctx context.Context, component *monax.Component) error {
@@ -837,7 +930,7 @@ func (h *kubernetesHandler) waitForServiceUp(ctx context.Context, service *kuber
 	retryPolicy.MaxElapsedTime = time.Duration(params.GetWaitForServiceTimeoutSec()) * time.Second
 	if err := backoff.Retry(func() error {
 		return h.checkServiceUp(ctx, service)
-	}, retryPolicy); err != nil {
+	}, backoff.WithContext(retryPolicy, ctx)); err != nil {
 		return err
 	}
 	return nil

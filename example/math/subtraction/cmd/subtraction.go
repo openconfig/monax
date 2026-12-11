@@ -16,10 +16,9 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net"
-
-	"golang.org/x/net/context"
 
 	"flag"
 
